@@ -199,7 +199,7 @@ function renderResult(section_id, result) {
 
 	switch (result?.status) {
 	case 'ok':
-		setResult(section_id, '%d ms'.format(result.delay), 'green', title, int(delayOf(result)));
+		setResult(section_id, '%d ms'.format(result.delay), 'green', title, Math.round(delayOf(result)));
 		break;
 	case 'timeout':
 		setResult(section_id, _('Timeout'), 'red', title, SORT_FAILED);
