@@ -89,33 +89,36 @@ jobs:
           HOMEPROXY_APK_SIGN_KEY: ${{ secrets.HOMEPROXY_APK_SIGN_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${HOMEPROXY_APK_SIGN_KEY}" ]; then
-            echo "HOMEPROXY_APK_SIGN_KEY secret is required" >&2
-            exit 1
+
+          # 未配置 secret 时构建未签名 APK（安装需 apk add --allow-untrusted）
+          sign_args=()
+          if [ -n "${HOMEPROXY_APK_SIGN_KEY:-}" ]; then
+            cleanup_key() {
+              if [ -f "homeproxy-custom.key" ]; then
+                shred -u homeproxy-custom.key 2>/dev/null || rm -f homeproxy-custom.key
+              fi
+            }
+            trap cleanup_key EXIT INT TERM
+            umask 077
+            printf '%s\n' "${HOMEPROXY_APK_SIGN_KEY}" > homeproxy-custom.key
+            openssl pkey -in homeproxy-custom.key -pubout -out homeproxy-custom.pem
+            sign_args+=(APK_SIGN_KEY="../homeproxy-custom.key")
+          else
+            echo "::warning::HOMEPROXY_APK_SIGN_KEY 未配置，本次构建未签名 APK"
           fi
 
-          # Setup trap to clean private key on exit/failure
-          cleanup_key() {
-            if [ -f "homeproxy-custom.key" ]; then
-              shred -u homeproxy-custom.key 2>/dev/null || rm -f homeproxy-custom.key
-            fi
-          }
-          trap cleanup_key EXIT INT TERM
-
-          umask 077
-          printf '%s\n' "${HOMEPROXY_APK_SIGN_KEY}" > homeproxy-custom.key
-          openssl pkey -in homeproxy-custom.key -pubout -out homeproxy-custom.pem
           pushd .github
           CUSTOM_PKG_NAME="homeproxy-custom" \
             CUSTOM_PKG_VERSION="${HOMEPROXY_APK_VERSION}" \
-            CUSTOM_PKG_DESCRIPTION="HomeProxy 修改版，内置简体中文；支持 Surge 格式节点订阅、连通性测试、SS2022 + ShadowTLS、Selector 路由节点、路由节点正则筛选节点、路由规则直选节点、运行时 outbound tag 映射为节点真实名称、HomeProxy 配置备份 / 恢复、默认开启 Clash API、MetaCubeXD 面板入口，并隐藏 SS2022 + ShadowTLS 生成的 cfg-xxx-out-shadowtls 中间层节点。" \
-            APK_SIGN_KEY="../homeproxy-custom.key" \
+            CUSTOM_PKG_DESCRIPTION="HomeProxy 修改版，内置简体中文；支持 Surge 格式节点订阅、连通性测试、SS2022 + ShadowTLS、Selector 路由节点、路由节点正则筛选节点、路由规则直选节点、运行时 outbound tag 映射为节点真实名称、HomeProxy 配置备份 / 恢复、默认开启 Clash API、MetaCubeXD 面板入口、自动保活与最优节点切换，并隐藏 SS2022 + ShadowTLS 生成的 cfg-xxx-out-shadowtls 中间层节点。" \
+            env "${sign_args[@]}" \
             fakeroot bash build-ipk.sh apk "snapshot"
           popd
 
-          # Explicitly cleanup after successful build
-          cleanup_key
-          trap - EXIT INT TERM
+          if [ -f homeproxy-custom.key ]; then
+            cleanup_key
+            trap - EXIT INT TERM
+          fi
 
       - name: Prepare release assets
         env:
@@ -123,34 +126,34 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Setup trap to clean private key on exit/failure
-          cleanup_key() {
-            if [ -f "homeproxy-custom.key" ]; then
-              shred -u homeproxy-custom.key 2>/dev/null || rm -f homeproxy-custom.key
-            fi
-          }
-          trap cleanup_key EXIT INT TERM
-
-          # Re-create private key for Packages.adb signing
-          umask 077
-          printf '%s\n' "${HOMEPROXY_APK_SIGN_KEY}" > homeproxy-custom.key
-
           app_apk_file="$(ls .github/homeproxy-custom_*.apk | head -n 1)"
           cp "$app_apk_file" homeproxy-custom_all.apk
 
-          mkdir -p apk-keys
-          cp homeproxy-custom.pem apk-keys/
+          if [ -n "${HOMEPROXY_APK_SIGN_KEY:-}" ]; then
+            cleanup_key() {
+              if [ -f "homeproxy-custom.key" ]; then
+                shred -u homeproxy-custom.key 2>/dev/null || rm -f homeproxy-custom.key
+              fi
+            }
+            trap cleanup_key EXIT INT TERM
 
-          apk --keys-dir "$PWD/apk-keys" mkndx \
-            --sign-key homeproxy-custom.key \
-            --description "HomeProxy Custom ${HOMEPROXY_APK_VERSION}" \
-            --pkgname-spec '${name}_all.apk' \
-            --output Packages.adb \
-            homeproxy-custom_all.apk
+            umask 077
+            printf '%s\n' "${HOMEPROXY_APK_SIGN_KEY}" > homeproxy-custom.key
+            mkdir -p apk-keys
+            cp homeproxy-custom.pem apk-keys/
 
-          # Clean up private key immediately after signing
-          cleanup_key
-          trap - EXIT INT TERM
+            apk --keys-dir "$PWD/apk-keys" mkndx \
+              --sign-key homeproxy-custom.key \
+              --description "HomeProxy Custom ${HOMEPROXY_APK_VERSION}" \
+              --pkgname-spec '${name}_all.apk' \
+              --output Packages.adb \
+              homeproxy-custom_all.apk
+
+            cleanup_key
+            trap - EXIT INT TERM
+          else
+            echo "::warning::未签名构建，跳过 Packages.adb 索引与公钥"
+          fi
           cat > RELEASE_NOTES.md <<'EOF'
           ## HomeProxy Custom
 
@@ -172,11 +175,16 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           title="HomeProxy Custom ${HOMEPROXY_APK_VERSION}"
-          assets=(
-            homeproxy-custom_all.apk
-            Packages.adb
-            homeproxy-custom.pem
-          )
+          assets=(homeproxy-custom_all.apk)
+          for f in Packages.adb homeproxy-custom.pem; do
+            [ -f "$f" ] && assets+=("$f")
+          done
+          if [ ! -f Packages.adb ]; then
+            {
+              echo ""
+              echo "> 本次为未签名构建。安装：\`apk add --allow-untrusted ./homeproxy-custom_all.apk\`"
+            } >> RELEASE_NOTES.md
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release edit "$tag" \
               --title "$title" \
