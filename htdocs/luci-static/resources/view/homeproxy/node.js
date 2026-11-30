@@ -557,6 +557,7 @@ function renderNodeSettings(section, data, features, main_node, routing_mode) {
 		hpTcping.ensureStyle();
 		return E('span', {
 			id: hpTcping.nodeId(section_id),
+			'data-sort-value': '999999',
 			class: 'homeproxy-node-tcping homeproxy-latency-pill',
 			role: 'button',
 			tabindex: '0',
