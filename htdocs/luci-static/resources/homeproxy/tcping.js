@@ -7,9 +7,11 @@
 'use strict';
 'require baseclass';
 'require rpc';
+'require uci';
 'require ui';
 
 const MAX_NODES = 300;
+const SORT_FAILED = 999999;   /* 未测/失败排最后 */
 const HELP_TEXT = _('Speed tests use the current runtime configuration. To test all nodes, add them to a running node group with a node regex such as .*');
 const running = {};
 
@@ -159,13 +161,14 @@ function formatTestedAt(result) {
 	}
 }
 
-function setResult(section_id, text, color, title) {
+function setResult(section_id, text, color, title, sort_key) {
 	let el = document.getElementById(nodeId(section_id));
 
 	if (!el)
 		return false;
 
 	replaceElementContent(el, text);
+	el.setAttribute('data-sort-value', String(sort_key != null ? sort_key : SORT_FAILED));
 	el.title = title || '';
 	el.style.setProperty('color', color || '');
 	el.classList.remove('homeproxy-tcping-busy');
@@ -196,33 +199,139 @@ function renderResult(section_id, result) {
 
 	switch (result?.status) {
 	case 'ok':
-		setResult(section_id, '%d ms'.format(result.delay), 'green', title);
+		setResult(section_id, '%d ms'.format(result.delay), 'green', title, int(delayOf(result)));
 		break;
 	case 'timeout':
-		setResult(section_id, _('Timeout'), 'red', title);
+		setResult(section_id, _('Timeout'), 'red', title, SORT_FAILED);
 		break;
 	case 'unsupported':
-		setResult(section_id, _('Unsupported'), 'gray', title);
+		setResult(section_id, _('Unsupported'), 'gray', title, SORT_FAILED);
 		break;
 	case 'invalid':
-		setResult(section_id, _('No address'), 'red', title);
+		setResult(section_id, _('No address'), 'red', title, SORT_FAILED);
 		break;
 	case 'missing':
-		setResult(section_id, _('Missing'), 'red', title);
+		setResult(section_id, _('Missing'), 'red', title, SORT_FAILED);
 		break;
 	case 'skipped':
-		setResult(section_id, _('Skipped'), 'gray', title);
+		setResult(section_id, _('Skipped'), 'gray', title, SORT_FAILED);
 		break;
 	case 'unloaded':
-		setResult(section_id, _('Not loaded'), 'gray', title);
+		setResult(section_id, _('Not loaded'), 'gray', title, SORT_FAILED);
 		break;
 	default:
-		setResult(section_id, _('Failed'), 'red', title);
+		setResult(section_id, _('Failed'), 'red', title, SORT_FAILED);
 		break;
 	}
 
 	return true;
 }
+
+function delayOf(result) {
+	let d = Number(result?.delay);
+	return isNaN(d) ? SORT_FAILED : d;
+}
+
+/* ---------- 延迟列排序 ---------- */
+
+function delayColumnIndex(tableEl) {
+	let rows = Array.prototype.slice.call(
+		tableEl?.tBodies?.[0]?.querySelectorAll('tr.cbi-section-table-row') || [], 0, 5);
+
+	for (let tr of rows)
+		for (let i = 0; i < tr.cells.length; i++)
+			if (tr.cells[i].querySelector('.homeproxy-latency-pill'))
+				return i;
+
+	return -1;
+}
+
+function pillKey(tr, idx) {
+	let raw = tr.cells[idx]?.querySelector('.homeproxy-latency-pill')?.getAttribute('data-sort-value');
+	let n = (raw == null || raw === '') ? SORT_FAILED : Number(raw);
+
+	return isNaN(n) ? SORT_FAILED : n;
+}
+
+function sortRowsByDelay(tableEl, direction) {
+	let tbody = tableEl?.tBodies?.[0],
+	    idx = delayColumnIndex(tableEl);
+
+	if (!tbody || idx < 0)
+		return false;
+
+	let rows = Array.from(tbody.querySelectorAll('tr.cbi-section-table-row'));
+
+	if (rows.length < 2)
+		return false;
+
+	rows.sort((a, b) => (direction === 'desc') ? (pillKey(b, idx) - pillKey(a, idx))
+	                                            : (pillKey(a, idx) - pillKey(b, idx)));
+
+	for (let tr of rows)
+		tbody.appendChild(tr);
+
+	return true;
+}
+
+function latencyTables() {
+	return Array.from(document.querySelectorAll('table.cbi-section-table'))
+		.filter((t) => delayColumnIndex(t) >= 0);
+}
+
+function autoSortEnabled() {
+	try {
+		return uci.get('homeproxy', 'config', 'auto_sort_delay') !== '0';
+	} catch (e) {
+		return true;
+	}
+}
+
+function autoSortAll() {
+	if (!autoSortEnabled())
+		return;
+
+	for (let table of latencyTables())
+		sortRowsByDelay(table, 'asc');
+}
+
+/*
+ * LuCI 的 handleSort 按 cfgvalue（UCI 值）排序，延迟是虚拟列取不到值，
+ * 点表头等于不排序。这里只接管「延迟」列，其余列仍走原生逻辑。
+ */
+function bindDelaySort() {
+	if (bindDelaySort.bound)
+		return;
+
+	bindDelaySort.bound = true;
+
+	document.addEventListener('click', (ev) => {
+		let th = ev.target?.closest?.('th');
+
+		if (!th)
+			return;
+
+		let table = th.closest('table'),
+		    idx = Array.prototype.indexOf.call(th.parentNode?.children || [], th);
+
+		if (!table || idx < 0 || delayColumnIndex(table) !== idx)
+			return;
+
+		ev.preventDefault();
+		ev.stopPropagation();
+
+		let descending = th.getAttribute('data-sort-direction') === 'asc';
+
+		sortRowsByDelay(table, descending ? 'desc' : 'asc');
+
+		for (let other of table.querySelectorAll('th'))
+			other.removeAttribute('data-sort-direction');
+
+		th.setAttribute('data-sort-direction', descending ? 'desc' : 'asc');
+	}, true);
+}
+
+bindDelaySort();
 
 function runSingle(section_id, notices) {
 	return L.resolveDefault(callNodeTcping(section_id), {}).then((res) => {
@@ -250,6 +359,9 @@ return baseclass.extend({
 	nodeId: nodeId,
 	ensureStyle: ensureStyle,
 	renderIcon: renderSpeedtestIcon,
+	bindDelaySort: bindDelaySort,
+	sortRowsByDelay: sortRowsByDelay,
+	autoSortAll: autoSortAll,
 
 	runNode(section_id, ev) {
 		let notices = {};
@@ -329,6 +441,8 @@ return baseclass.extend({
 				let message = _('Skipped %d nodes. At most %d nodes can be tested at once.').format(skipped_sections.length, MAX_NODES);
 				ui.addNotification(null, E('p', message));
 			}
+
+			autoSortAll();
 
 			if (btn) {
 				btn.disabled = false;
